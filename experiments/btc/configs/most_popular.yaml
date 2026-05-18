@@ -1,0 +1,22 @@
+defaults:
+  - default
+  - _self_
+
+name: most_popular
+
+# Baseline: всегда предсказывает самый популярный класс.
+# Нижняя граница качества — любая модель должна быть лучше.
+
+module:
+  _target_: hotpp.modules.MostPopularModule
+  k: ${max_predictions}
+  num_classes: ${num_classes}
+  seq_encoder:  # не используется
+    rnn_partial:
+      _target_: hotpp.nn.GRU
+      _partial_: true
+      hidden_size: ${rnn_hidden_size}
+  head_partial: ${head}
+
+trainer:
+  max_epochs: 0

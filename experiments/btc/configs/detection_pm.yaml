@@ -1,0 +1,14 @@
+defaults:
+  - detection
+  - _self_
+
+name: detection_pm
+
+module:
+  loss:
+    next_item_loss:
+      losses:
+        labels:
+          _target_: hotpp.losses.PenaltyMatrixLoss
+          num_classes: ${num_classes}
+          stats_path: ${data_dir}/label_stats.json

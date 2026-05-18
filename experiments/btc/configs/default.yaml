@@ -1,0 +1,111 @@
+# Базовый конфиг для BTC/USDT Volume Bars эксперимента
+#
+# Данные: Volume Bars (threshold=5 BTC), 30 дней BTC/USDT
+# Время:  в часах (float), нерегулярное
+# Метки:  0..3 (4 квантильных класса лог-доходности)
+#
+# Ключевые параметры:
+#   num_classes=4        — количество классов (меток)
+#   max_time_delta=0.25  — максимальный межбарный интервал в часах (15 мин)
+#   horizon=0.5          — горизонт предсказания в часах (30 мин)
+#   max_predictions=64   — K: сколько будущих событий предсказываем
+
+seed_everything: 42
+num_evaluation_seeds: 1        # для 30 дней данных одного прогона достаточно
+
+num_classes: 4
+data_dir: data                 # директория с данными; переопределяй для 8 классов: data_8cls
+max_predictions: 64            # K=64 голов ≈ 3.4× среднего числа событий в горизонте (~19)
+max_time_delta: 0.083          # ~5 минут в часах: медиана между барами ~47s, отсекаем аномальные паузы
+max_duration: 0.083
+time_smoothing: null           # время непрерывное
+
+rnn_hidden_size: 64
+rnn_inference_context: 256   # должно быть > max_length (128), иначе windowing падает
+rnn_inference_context_step: 128
+
+# Параметры для intensity-based моделей (RMTPP)
+max_intensity: null
+thinning_params:
+  max_steps: 100
+  max_delta: ${max_time_delta}
+  bound_samples: 100
+
+# Параметры для Next-K и Diffusion
+next_k: ${max_predictions}
+
+# Метрика оценки
+metric:
+  _target_: hotpp.metrics.HorizonMetric
+  max_time_delta: ${max_time_delta}
+  horizon: 0.25                # 15 минут вперёд (~19 событий ожидается, K=64 это 3.4x)
+  horizon_evaluation_step: 4
+  map_deltas: [0.05]           # ~3 минуты — окно совпадения для T-mAP
+  map_target_length: 32
+  otd_steps: 5
+  otd_insert_cost: 1
+  otd_delete_cost: 1
+
+logger:
+  _target_: pytorch_lightning.loggers.CSVLogger
+  save_dir: lightning_logs
+  name: ${name}
+model_path: checkpoints/${name}.ckpt
+report: results/${name}.yaml
+
+data_module:
+  _target_: hotpp.data.HotppDataModule
+  batch_size: 32
+  min_length: 64
+  max_length: 128
+  num_workers: 0             # 0 = без мультипроцессинга (стабильнее на Mac)
+  train_path: ${data_dir}/train.parquet
+  val_path: ${data_dir}/val.parquet
+  test_path: ${data_dir}/test.parquet
+
+head:
+  _target_: hotpp.nn.Head
+  _partial_: true
+  hidden_dims: [64]
+  use_batch_norm: true
+
+conditional_head:
+  _target_: hotpp.nn.ConditionalHead
+  _partial_: true
+  hidden_dims: [64, 128]
+  use_batch_norm: true
+
+module:
+  seq_encoder:
+    _target_: hotpp.nn.RnnEncoder
+    embedder:
+      _target_: hotpp.nn.Embedder
+      embeddings:
+        labels:
+          in: ${num_classes}
+          out: 16
+      numeric_values:
+        timestamps: identity
+    max_time_delta: ${max_time_delta}
+  optimizer_partial:
+    _partial_: true
+    _target_: torch.optim.Adam
+    lr: 0.001
+    weight_decay: 0.0
+  lr_scheduler_partial:
+    _partial_: true
+    _target_: torch.optim.lr_scheduler.StepLR
+    step_size: 5
+    gamma: 0.8
+  val_metric: ${metric}
+  test_metric: ${metric}
+
+trainer:
+  accelerator: cpu
+  devices: 1
+  max_epochs: 30
+  enable_checkpointing: true
+  deterministic: true
+  precision: 32
+  gradient_clip_val: 1
+  check_val_every_n_epoch: 5

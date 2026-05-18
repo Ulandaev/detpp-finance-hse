@@ -512,3 +512,84 @@ class BinaryCrossEntropyLoss(BaseLoss):
     def predict_samples(self, predictions, temperature=1):
         probs = torch.sigmoid(predictions / temperature)  # (B, L, 1).
         return (torch.rand_like(probs) < probs).long()
+
+
+class PenaltyMatrixLoss(BaseLoss):
+    """Financially-calibrated label loss using a penalty matrix.
+
+    For each prediction, the loss is the expected financial cost under the predicted distribution:
+        L = sum_{l'} p_pred(l') * C[l_true, l']
+    where C[l_true, l_pred] = |mu_{l_true} - mu_{l_pred}|
+    and mu_l is the mean log-return of class l computed from training data.
+
+    Confusing a large-down bar with a large-up bar incurs maximal penalty;
+    confusing adjacent classes incurs near-zero penalty if their returns are similar.
+
+    Args:
+        num_classes: Number of label classes.
+        stats_path: Path to label_stats.json produced by prepare_dataset.py.
+        grad_scale: Gradient multiplier.
+    """
+
+    def __init__(self, num_classes, stats_path, grad_scale=None):
+        super().__init__(input_size=num_classes, target_size=1, grad_scale=grad_scale)
+        import json
+        with open(stats_path) as f:
+            stats = json.load(f)
+        means = torch.tensor(stats["class_means"], dtype=torch.float32)  # (L,)
+        # C[i, j] = |mu_i - mu_j|, normalized to [0, 1] so L_labels is on the same scale
+        # as L_presence and L_timestamps (without normalization the raw values ~0.001
+        # are ~700x smaller than other loss components, causing label gradients to vanish)
+        C = torch.abs(means.unsqueeze(0) - means.unsqueeze(1))  # (L, L)
+        C = C / (C.max() + 1e-8)
+        self.register_buffer("penalty_matrix", C)
+
+    @property
+    def need_interpolator(self):
+        return False
+
+    @property
+    def num_classes(self):
+        return self.input_size
+
+    def compute_loss(self, inputs, predictions, mask=None):
+        """Compute penalty-matrix loss between predictions and targets.
+
+        NOTE: the model predicts next inputs.
+
+        Args:
+            inputs: Input features with shape (B, L, *).
+            predictions: Logits with shape (B, L, *, C) or (B, 1, *, C).
+            mask: Sequence lengths mask with shape (B, L) or None.
+
+        Returns:
+            Losses tensor with shape (B, L-1, *), mask and empty metrics dict.
+        """
+        if inputs.ndim < 2:
+            raise ValueError(f"Expected labels with shape (B, L, *), got {inputs.shape}.")
+        broadcast = (predictions.shape[1] != inputs.shape[1]) and (predictions.shape[1] == 1)
+        predictions = predictions if broadcast else predictions[:, :-1]  # (B, L-1, *, C)
+        targets = inputs[:, 1:].long()  # (B, L-1, *)
+        mask = torch.logical_and(mask[:, 1:], mask[:, :-1]) if mask is not None else None
+
+        probs = torch.softmax(predictions, dim=-1)  # (B, L-1, *, C)
+        # penalty_matrix[targets] gathers the row for each true class: (B, L-1, *, C)
+        penalties = self.penalty_matrix[targets]
+        losses = (probs * penalties).sum(-1)  # (B, L-1, *)
+        return losses, mask, {}
+
+    def predict_logits(self, predictions, temperature=1):
+        logits = predictions
+        if temperature != 1:
+            logits = logits / temperature
+        return logits - torch.logsumexp(logits, dim=-1, keepdim=True)  # (B, L, C)
+
+    def predict_modes(self, predictions):
+        return predictions.argmax(-1).unsqueeze(-1)  # (B, L, 1)
+
+    def predict_means(self, predictions):
+        return self.predict_modes(predictions)
+
+    def predict_samples(self, predictions, temperature=1):
+        probs = torch.softmax(predictions / temperature, dim=-1)  # (B, L, C)
+        return torch.distributions.categorical.Categorical(probs).sample().unsqueeze(-1)  # (B, L, 1)

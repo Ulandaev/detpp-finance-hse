@@ -1,0 +1,7 @@
+defaults:
+  - detection_hybrid
+  - _self_
+
+name: detection_hybrid_8cls
+num_classes: 8
+data_dir: data_8cls
